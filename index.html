@@ -1,0 +1,686 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dino Run</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #17181c; overflow: hidden; }
+  body, button, input, select { font: 14px/1.4 "Segoe UI", system-ui, sans-serif; }
+  #c { position: absolute; display: block; image-rendering: pixelated; touch-action: none; }
+  #open { position: absolute; left: 50%; transform: translate(-50%, -50%); padding: 3px 12px; border: 1px solid #555963;
+          border-radius: 4px; background: #24262c; color: #d3d5db; cursor: pointer; }
+  #open:hover { background: #343740; }
+  dialog { width: 400px; max-width: calc(100vw - 24px); max-height: calc(100vh - 24px); box-sizing: border-box; overflow: auto;
+           padding: 18px 22px; border: 1px solid #555963; border-radius: 8px; background: #24262c; color: #e4e5e9; }
+  dialog::backdrop { background: rgba(0, 0, 0, .35); }
+  h2 { margin: 0 0 10px; font-size: 18px; font-weight: 600; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 36px; }
+  .row select, .row input[type=range] { width: 210px; box-sizing: border-box; }
+  .row input[type=number] { width: 84px; box-sizing: border-box; }
+  dialog select, dialog input[type=number], dialog button { padding: 4px 8px; border: 1px solid #555963; border-radius: 4px;
+           background: #17181c; color: #e4e5e9; }
+  dialog input { accent-color: #9fb4e8; }
+  dialog button { cursor: pointer; padding: 6px 12px; }
+  dialog button:hover { background: #343740; }
+  dialog :focus-visible, #open:focus-visible { outline: 2px solid #9fb4e8; outline-offset: 1px; }
+  #note { margin: 0 0 6px; color: #b3b6be; font-size: 13px; }
+  .buttons { display: flex; gap: 8px; margin-top: 14px; }
+  #done { margin-left: auto; background: #dfe3ee; color: #17181c; border-color: #dfe3ee; }
+  #done:hover { background: #fff; }</style>
+</head>
+<body>
+<canvas id="c" aria-label="Dino Run game"></canvas>
+<button id="open" tabindex="-1">Settings (O)</button>
+<dialog id="menu" aria-labelledby="menu-title">
+  <h2 id="menu-title">Settings</h2>
+  <div class="row"><label for="preset">Resolution</label>
+    <select id="preset">
+      <option value="auto">Fit my screen</option>
+      <option value="800x300">800 × 300</option>
+      <option value="1024x380">1024 × 380</option>
+      <option value="1280x472">1280 × 472</option>
+      <option value="1366x504">1366 × 504</option>
+      <option value="1600x590">1600 × 590</option>
+      <option value="1920x708">1920 × 708</option>
+      <option value="2560x944">2560 × 944</option>
+      <option value="custom">Custom</option>
+    </select></div>
+  <div class="row"><span>Width × height (pixels)</span>
+    <span><input id="width" type="number" min="400" max="7680" aria-label="Game width in pixels"> ×
+    <input id="height" type="number" min="150" max="4320" aria-label="Game height in pixels"></span></div>
+  <p id="note"></p>
+  <div class="row"><label for="zoom">Character size</label>
+    <select id="zoom"><option value="small">Small (see further ahead)</option><option value="normal">Normal</option><option value="large">Large (less warning)</option></select></div>
+  <div class="row"><label for="pace">Starting speed</label>
+    <select id="pace"><option value="slow">Slow</option><option value="normal">Normal</option><option value="fast">Fast</option></select></div>
+  <div class="row"><label for="sky">Day and night</label>
+    <select id="sky"><option value="cycle">Change every 700 points</option><option value="day">Always day</option><option value="night">Always night</option></select></div>
+  <div class="row"><label for="surround">Around the game</label>
+    <select id="surround"><option value="dark">Dark</option><option value="light">Light</option></select></div>
+  <div class="row"><label for="sound">Sound</label><input id="sound" type="checkbox"></div>
+  <div class="row"><label for="volume">Volume</label><input id="volume" type="range" min="0" max="100" step="5"></div>
+  <div class="row"><label for="fps">Show FPS</label><input id="fps" type="checkbox"></div>
+  <div class="buttons"><button id="defaults">Restore defaults</button><button id="clear">Clear high score</button><button id="done">Done</button></div>
+</dialog>
+<script>
+(function () {
+'use strict';
+
+/* ------------------------------------------------------------------
+   Why day/night does not lag here:
+   Chrome animates a colour-invert filter over the picture. This game
+   draws every sprite in 8 colour steps ONCE at load. Changing to night
+   only changes which ready-made sheet is copied from, so a transition
+   frame costs the same as any other frame.
+   Nothing is allocated during play, so there are no GC pauses either.
+   ------------------------------------------------------------------ */
+
+// Game units. The canvas is a HUD strip (FPS and scores) with the game box right below it.
+// W is the box width; OY is where the play area starts, leaving open sky above it.
+let W = 600, OY = 22;
+const HUD = 22, FLOOR = 140, PLAY_H = 142, GROUND_H = 16;
+const GROUND_W = 1200;
+const STEPS = 8;                          // sprite colour steps, day -> night
+const BG_STEPS = 64;                      // background colour steps
+const FRAME = 1000 / 60;                  // speeds below are per 1/60 s
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d', { alpha: false });
+
+/* ---------------------------- pixel art ---------------------------- */
+const DINO_BODY = [
+  '...........########.',
+  '..........##########',
+  '..........##.#######',
+  '..........##########',
+  '..........##########',
+  '..........##########',
+  '..........#####.....',
+  '..........########..',
+  '#........#####......',
+  '#.......######......',
+  '##....##########....',
+  '###..#########.#....',
+  '##############......',
+  '##############......',
+  '.############.......',
+  '..###########.......',
+  '...#########........',
+  '....#######.........'];
+const LEGS_STAND = ['.....###.##.........', '.....##...#.........', '.....#....#.........', '.....##...##........'];
+const LEGS_A     = ['.....###..##........', '.....##.............', '.....#..............', '.....##.............'];
+const LEGS_B     = ['......##.##.........', '.......##.#.........', '..........#.........', '..........##........'];
+const DEAD_BODY = DINO_BODY.slice();
+DEAD_BODY[1] = '..........#...######';
+DEAD_BODY[2] = '..........#.#.######';
+DEAD_BODY[3] = '..........#...######';
+
+const DUCK_BODY = [
+  '#..................########.',
+  '##...##########...##########',
+  '###.#############.##.#######',
+  '############################',
+  '.###########################',
+  '..##########################',
+  '...################.#####...',
+  '....##############..########',
+  '.....########.##............'];
+const DUCK_A = ['.....###..##................', '.....##.....................', '.....#......................', '.....##.....................'];
+const DUCK_B = ['......##.###................', '..........##................', '..........#.................', '..........##................'];
+
+const rep = (row, n) => Array(n).fill(row);
+const mirror = rows => rows.map(r => r.split('').reverse().join(''));
+const SMALL = ['...##...', '...##...', '...##..#', '#..##..#', '#..##..#', '#..##..#', '#..##..#',
+  '#..#####', '#..####.', '#####...', '.####...'].concat(rep('...##...', 6));
+const LARGE = ['.....##.....', '....####....', '....####..#.', '....####..##', '.#..####..##', '##..####..##',
+  '##..####..##', '##..####..##', '##..####..##', '##..#######.', '##..######..', '#######.....'.replace('.....', '#....'),
+  '.#######....', '..######....'].concat(rep('....####....', 10));
+const BIRD_UP = [
+  '.......#..............', '.......##.............', '...#...###............', '..##...####...........',
+  '.###...#####..........', '#####..######.........', '###############.......', '....################..',
+  '.....#################', '......##############..', '.......###########....', '........########......']
+  .concat(rep('......................', 4));
+const BIRD_DOWN = rep('......................', 2).concat([
+  '...#..................', '..##..................', '.###..................', '#####.................',
+  '###############.......', '....################..', '.....#################', '......##############..',
+  '.......###########....', '.......#######........', '.......#####..........', '.......###............',
+  '.......##.............', '.......#..............']);
+const CLOUD = ['.........####..........', '......##########.......', '....#############.###..',
+  '..#####################', '#######################'];
+const STAR = ['..#..', '..#..', '#####', '..#..', '..#..'];
+
+function moonArt(shift) {
+  const rows = [];
+  for (let y = 0; y < 18; y++) {
+    let r = '';
+    for (let x = 0; x < 18; x++) {
+      const a = Math.hypot(x - 8.5, y - 8.5) < 9;
+      const b = Math.hypot(x - 8.5 - shift, y - 8.5) < 9;
+      r += a && !b ? '#' : '.';
+    }
+    rows.push(r);
+  }
+  return rows;
+}
+
+// 5x7 font, one base-32 digit per row
+const FONT = {
+  A:'ehhvhhh',B:'uhhuhhu',C:'ehggghe',D:'uhhhhhu',E:'vgguggv',F:'vgguggg',G:'ehgnhhf',H:'hhhvhhh',I:'e44444e',
+  J:'72222ic',K:'hikokih',L:'ggggggv',M:'hrllhhh',N:'hhpljhh',O:'ehhhhhe',P:'uhhuggg',Q:'ehhhlid',R:'uhhukih',
+  S:'fgge11u',T:'v444444',U:'hhhhhhe',V:'hhhhha4',W:'hhhllla',X:'hha4ahh',Y:'hhha444',Z:'v1248gv',
+  0:'ehjlphe',1:'4c4444e',2:'eh1248v',3:'v2421he',4:'26aiv22',5:'vgu11he',6:'68guhhe',7:'v124888',8:'ehhehhe',9:'ehhf12c'
+};
+
+/* ------------------------- sprite sheets --------------------------- */
+const sprites = [];
+let packX = 0, packY = GROUND_H + 4, shelf = 0;   // the ground strip sits on top
+function sprite(rows, pale) {
+  const w = rows[0].length * 2, h = rows.length * 2;
+  if (packX + w + 2 > GROUND_W) { packX = 0; packY += shelf + 2; shelf = 0; }
+  const s = { rows, pale: !!pale, x: packX, y: packY, w, h, sx: 0, sy: 0, sw: 0, sh: 0 };
+  packX += w + 2;
+  if (h > shelf) shelf = h;
+  sprites.push(s);
+  return s;
+}
+const S_STAND = sprite(DINO_BODY.concat(LEGS_STAND));
+const S_RUN = [sprite(DINO_BODY.concat(LEGS_A)), sprite(DINO_BODY.concat(LEGS_B))];
+const S_DEAD = sprite(DEAD_BODY.concat(LEGS_STAND));
+const S_DUCK = [sprite(DUCK_BODY.concat(DUCK_A)), sprite(DUCK_BODY.concat(DUCK_B))];
+const S_SMALL = [sprite(SMALL), sprite(mirror(SMALL))];
+const S_LARGE = [sprite(LARGE), sprite(mirror(LARGE))];
+const S_BIRD = [sprite(BIRD_UP), sprite(BIRD_DOWN)];
+const S_CLOUD = sprite(CLOUD, true);
+const S_STAR = sprite(STAR);
+const S_MOON = [sprite(moonArt(6)), sprite(moonArt(10)), sprite(moonArt(99)), sprite(moonArt(-10)), sprite(moonArt(-6))];
+const glyphs = new Array(128).fill(null);
+for (const ch in FONT) {
+  glyphs[ch.charCodeAt(0)] = sprite(FONT[ch].split('').map(d =>
+    parseInt(d, 32).toString(2).padStart(5, '0').replace(/0/g, '.').replace(/1/g, '#')));
+}
+const SHEET_H = packY + shelf + 2;
+
+const bumps = [];                         // ground texture: x, y, length
+for (let i = 0; i < 150; i++) bumps.push([(Math.random() * (GROUND_W / 2 - 6) | 0) * 2, 4 + (Math.random() * 2 | 0) * 2, 2 + (Math.random() * 4 | 0) * 2]);
+const lerp = (a, b, t) => a + (b - a) * t;
+const rgb = (a, b, t) => 'rgb(' + a.map((v, i) => Math.round(lerp(v, b[i], t))).join(',') + ')';
+
+// The background passes through a dusk tone. Sprites darken towards the middle and then
+// flip to light, so obstacles never blend into the background during the change.
+const DAY = [247, 247, 247], DUSK = [122, 112, 124], NIGHT = [30, 32, 40];
+const bgColors = [];
+for (let i = 0; i < BG_STEPS; i++) {
+  const t = i / (BG_STEPS - 1);
+  bgColors.push(t < 0.5 ? rgb(DAY, DUSK, t * 2) : rgb(DUSK, NIGHT, t * 2 - 1));
+}
+const palettes = [];
+for (let i = 0; i < STEPS; i++) {
+  const half = STEPS / 2, dark = i < half;
+  const t = dark ? i / (half - 1) : (i - half) / (half - 1);
+  palettes.push(dark
+    ? { ink: rgb([83, 83, 83], [12, 12, 16], t), pale: rgb([218, 220, 224], [146, 136, 148], t) }
+    : { ink: rgb([255, 255, 255], [190, 193, 200], t), pale: rgb([98, 90, 102], [58, 61, 72], t) });
+}
+
+let S = 0;                                // screen pixels per unit, in halves: art pixels are 2 units, so they stay sharp
+const sheets = [];
+for (let i = 0; i < STEPS; i++) sheets.push(document.createElement('canvas'));
+
+function buildSheets() {
+  for (const s of sprites) { s.sx = s.x * S; s.sy = s.y * S; s.sw = s.w * S; s.sh = s.h * S; }
+  for (let i = 0; i < STEPS; i++) {
+    const cv = sheets[i];
+    cv.width = GROUND_W * S; cv.height = SHEET_H * S;
+    const g = cv.getContext('2d');
+    g.scale(S, S);
+    g.fillStyle = palettes[i].ink;
+    g.fillRect(0, 0, GROUND_W, 2);
+    for (const b of bumps) g.fillRect(b[0], b[1], b[2], 2);
+    for (const s of sprites) {
+      g.fillStyle = s.pale ? palettes[i].pale : palettes[i].ink;
+      for (let y = 0; y < s.rows.length; y++) {
+        const r = s.rows[y];
+        for (let x = 0; x < r.length; x++) {
+          if (r[x] !== '#') continue;
+          let e = x + 1;
+          while (e < r.length && r[e] === '#') e++;
+          g.fillRect(s.x + x * 2, s.y + y * 2, (e - x) * 2, 2);
+          x = e;
+        }
+      }
+    }
+  }
+}
+
+/* ----------------------------- settings ---------------------------- */
+const DEFAULTS = { size: 'auto', width: 1366, height: 504, zoom: 'normal', pace: 'normal', sky: 'cycle', surround: 'dark', sound: true, volume: 100, fps: true };
+const CHOICES = { zoom: { small: 680, normal: 540, large: 450 }, pace: { slow: 5, normal: 6, fast: 8 },
+  sky: { cycle: 1, day: 1, night: 1 }, surround: { dark: '#17181c', light: '#dcdde1' }, size: { auto: 1, fixed: 1 } };
+const settings = Object.assign({}, DEFAULTS);
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+try {
+  const saved = JSON.parse(localStorage.getItem('dino-settings')) || {};
+  for (const k in DEFAULTS) {             // ignore anything damaged or unknown
+    if (typeof saved[k] !== typeof DEFAULTS[k]) continue;
+    if (CHOICES[k] && !Object.prototype.hasOwnProperty.call(CHOICES[k], saved[k])) continue;
+    settings[k] = saved[k];
+  }
+  settings.width = clamp(settings.width, 400, 7680); settings.height = clamp(settings.height, 150, 4320);
+  settings.volume = clamp(settings.volume, 0, 100);
+} catch (e) {}
+
+let boxW = 0, boxH = 0;                   // actual game box in screen pixels
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  const pw = Math.max(1, Math.round(window.innerWidth * dpr)), ph = Math.max(1, Math.round(window.innerHeight * dpr));
+  const auto = settings.size === 'auto';
+  boxW = auto ? pw : Math.min(pw, settings.width);
+  boxH = auto ? Math.round(ph * 504 / 768) : Math.min(ph, settings.height);
+  // As large as possible while still showing enough track ahead to react in time
+  const n = clamp(Math.floor(Math.min(boxW / CHOICES.zoom[settings.zoom], boxH / PLAY_H, ph / (PLAY_H + HUD)) * 2) / 2, 0.5, 6);
+  const hud = HUD * n;
+  boxH = Math.max(1, Math.min(boxH, ph - hud));
+  if (canvas.width !== boxW || canvas.height !== boxH + hud) { canvas.width = boxW; canvas.height = boxH + hud; }
+  ctx.imageSmoothingEnabled = false;
+  if (n !== S) {
+    S = n;
+    buildSheets();
+    // touch every sheet now, so none has to reach the GPU for the first time mid-game
+    for (const cv of sheets) ctx.drawImage(cv, 0, 0);
+  }
+  const top = Math.max(hud, Math.round((ph - boxH) * 123 / 264));
+  canvas.style.width = boxW / dpr + 'px';
+  canvas.style.height = (boxH + hud) / dpr + 'px';
+  canvas.style.left = Math.floor((pw - boxW) / 2) / dpr + 'px';
+  canvas.style.top = (top - hud) / dpr + 'px';
+  openButton.style.top = (top - hud / 2) / dpr + 'px';
+
+  const oldW = W;
+  W = boxW / S;
+  OY = (canvas.height - PLAY_H * S) / S;
+  for (const c of clouds) c.x *= W / oldW;
+  for (const s of stars) s.x *= W / oldW;
+  moonX *= W / oldW;
+  smallFont = Math.round(14 * dpr) + 'px "Segoe UI", system-ui, sans-serif';
+}
+let smallFont = '14px sans-serif';
+const openButton = document.getElementById('open');
+const skyY = t => HUD + 8 + t * (OY - HUD + 50);
+/* ------------------------------ sound ------------------------------ */
+let audio = null, gain = null;
+let sndJump = null, sndPoint = null, sndHit = null;
+function tone(parts) {                    // parts: [frequency, seconds] ...
+  let total = 0;
+  for (const p of parts) total += p[1];
+  const rate = audio.sampleRate, buf = audio.createBuffer(1, Math.ceil(total * rate), rate), d = buf.getChannelData(0);
+  let i = 0;
+  for (const p of parts) {
+    const n = Math.floor(p[1] * rate);
+    for (let k = 0; k < n; k++) d[i++] = ((k * p[0] / rate) % 1 < 0.5 ? 1 : -1) * 0.07 * (1 - k / n);
+  }
+  return buf;
+}
+function initAudio() {
+  if (audio) return;
+  try {
+    audio = new AudioContext();
+    gain = audio.createGain(); gain.gain.value = settings.volume / 100; gain.connect(audio.destination);
+    sndJump = tone([[520, 0.07]]);
+    sndPoint = tone([[660, 0.08], [990, 0.16]]);
+    sndHit = tone([[130, 0.09], [85, 0.16]]);
+  } catch (e) { audio = null; }
+}
+function play(buf) {
+  if (!audio || !settings.sound || !buf) return;
+  const n = audio.createBufferSource();
+  n.buffer = buf; n.connect(gain); n.start();
+}
+
+/* ------------------------------ state ------------------------------ */
+const READY = 0, RUNNING = 1, PAUSED = 2, OVER = 3;
+let state = READY;
+let speed = 6, distance = 0, score = 0, best = 0, clock = 0, overAt = 0;
+let height = 0, vel = 0, airborne = false, ducking = false;
+let jumpHeld = false, downHeld = false, jumpBuffer = 0;
+let groundX = 0, flash = 0, night = 0, nightLeft = 0, moonPhase = 0, moonX = 470;
+
+const SMALL_T = 0, LARGE_T = 1, BIRD_T = 2;
+const T_WIDTH = [16, 24, 44], T_GAP = [72, 72, 90], T_MULTI = [4, 7, 999], T_MIN = [0, 0, 8.5];
+const T_HITS = [
+  [[5, 1, 6, 33], [1, 8, 14, 10]],
+  [[8, 2, 8, 46], [1, 12, 22, 10]],
+  [[6, 13, 34, 8], [15, 6, 8, 18]]];
+const BIRD_Y = [104, 76, 48];
+const HIT_RUN = [[22, 2, 16, 11], [6, 20, 20, 12], [11, 32, 11, 10]];
+const HIT_DUCK = [[6, 4, 46, 12], [11, 16, 12, 8]];
+
+const obstacles = [];                     // fixed pool, reused for ever
+for (let i = 0; i < 8; i++) obstacles.push({ on: false, type: 0, count: 1, look: 0, x: 0, y: 0, w: 0, gap: 0, drift: 0 });
+let last = null, repeats = 0, lastType = -1;
+const clouds = [];
+for (let i = 0; i < 5; i++) clouds.push({ x: i * 140 + Math.random() * 80, y: Math.random() });     // y: 0-1 of the sky
+const stars = [];
+for (let i = 0; i < 14; i++) stars.push({ x: i * 43 + Math.random() * 30, y: Math.random() });
+
+try {
+  best = parseInt(localStorage.getItem('dino-best'), 10) || 0;
+} catch (e) {}
+function save(key, value) { try { localStorage.setItem(key, value); } catch (e) {} }
+
+function reset() {
+  speed = CHOICES.pace[settings.pace]; distance = 0; score = 0; clock = 0;
+  height = 0; vel = 0; airborne = false; ducking = false;
+  flash = 0; night = settings.sky === 'night' ? 1 : 0; nightLeft = 0; last = null; repeats = 0; lastType = -1;
+  for (let i = 0; i < obstacles.length; i++) obstacles[i].on = false;
+}
+
+function spawn() {
+  let o = null;
+  for (let i = 0; i < obstacles.length; i++) if (!obstacles[i].on) { o = obstacles[i]; break; }
+  if (!o) return;
+  let type;
+  do { type = Math.random() * 3 | 0; } while (speed < T_MIN[type] || (type === lastType && repeats >= 2));
+  repeats = type === lastType ? repeats + 1 : 1;
+  lastType = type;
+  o.on = true; o.type = type; o.look = Math.random() * 2 | 0;
+  o.count = speed >= T_MULTI[type] ? 1 + (Math.random() * 3 | 0) : 1;
+  o.w = T_WIDTH[type] * o.count;
+  o.y = type === BIRD_T ? BIRD_Y[Math.random() * 3 | 0] : FLOOR - (type === LARGE_T ? 48 : 34);
+  o.drift = type === BIRD_T ? (Math.random() < 0.5 ? -0.8 : 0.8) : 0;
+  o.x = W;
+  const min = o.w * speed + T_GAP[type];
+  o.gap = min + Math.random() * min * 0.5;
+  last = o;
+}
+
+function hits(o) {
+  const mine = ducking ? HIT_DUCK : HIT_RUN;
+  const px = 24, py = FLOOR - (ducking ? 26 : 44) - height;
+  const theirs = T_HITS[o.type], step = T_WIDTH[o.type];
+  for (let c = 0; c < o.count; c++) {
+    const ox = o.x + c * step;
+    for (let i = 0; i < theirs.length; i++) {
+      const b = theirs[i];
+      for (let j = 0; j < mine.length; j++) {
+        const a = mine[j];
+        if (px + a[0] < ox + b[0] + b[2] && px + a[0] + a[2] > ox + b[0] &&
+            py + a[1] < o.y + b[1] + b[3] && py + a[1] + a[3] > o.y + b[1]) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/* ------------------------------ update ----------------------------- */
+function update(ms) {
+  const f = ms / FRAME;                   // how many 1/60 s frames this step covers
+  clock += ms;
+
+  if (jumpBuffer > 0) jumpBuffer -= ms;
+  if (!airborne && jumpBuffer > 0 && !downHeld) {
+    airborne = true; jumpBuffer = 0; vel = 10 + speed / 10;
+    play(sndJump);
+  }
+  if (airborne) {
+    const g = downHeld ? 1.8 : 0.6;       // holding down drops faster
+    if (downHeld && vel > 0) vel = 0;
+    height += vel * f - 0.5 * g * f * f;
+    vel -= g * f;
+    if (vel > 5 && ((height > 30 && !jumpHeld) || height > 63)) vel = 5;
+    if (height <= 0) { height = 0; vel = 0; airborne = false; }
+  }
+  ducking = downHeld && !airborne;
+
+  if (speed < 13) speed = Math.min(13, speed + 0.001 * f);
+  const move = speed * f;
+  distance += move;
+  groundX = (groundX + move) % GROUND_W;
+
+  for (let i = 0; i < clouds.length; i++) {
+    const c = clouds[i];
+    c.x -= move * 0.12;
+    if (c.x < -50) { c.x = W + Math.random() * 160; c.y = Math.random(); }
+  }
+
+  const s = Math.floor(distance * 0.025);
+  if (s !== score) {
+    if (Math.floor(s / 100) > Math.floor(score / 100)) { flash = 1000; play(sndPoint); }
+    if (settings.sky === 'cycle' && Math.floor(s / 700) > Math.floor(score / 700)) {
+      nightLeft = 12000; moonPhase = (moonPhase + 1) % S_MOON.length; moonX = W - 130;
+    }
+    score = s;
+  }
+  if (flash > 0) flash -= ms;
+  if (settings.sky === 'night') night = Math.min(1, night + ms / 1200);
+  else if (nightLeft > 0) { nightLeft -= ms; night = Math.min(1, night + ms / 1200); }
+  else if (night > 0) night = Math.max(0, night - ms / 1200);
+  if (night > 0) {
+    moonX -= 0.25 * f; if (moonX < -40) moonX = W;
+    for (let i = 0; i < stars.length; i++) { stars[i].x -= 0.12 * f; if (stars[i].x < -10) stars[i].x += W + 20; }
+  }
+
+  if (clock > 1500 && (!last || !last.on || last.x + last.w + last.gap < W)) spawn();
+  for (let i = 0; i < obstacles.length; i++) {
+    const o = obstacles[i];
+    if (!o.on) continue;
+    o.x -= move + o.drift * f;
+    if (o.x + o.w < 0 && o !== last) o.on = false;
+    else if (o.x < 80 && hits(o)) { gameOver(); return; }
+  }
+}
+
+function gameOver() {
+  state = OVER; overAt = performance.now(); jumpBuffer = 0; flash = 0;
+  play(sndHit);
+  if (score > best) { best = score; save('dino-best', best); }
+}
+
+/* ------------------------------- draw ------------------------------ */
+let sheet = sheets[0], ink = '';
+function put(s, x, y) {
+  ctx.drawImage(sheet, s.sx, s.sy, s.sw, s.sh, Math.round(x * S), Math.round(y * S), s.sw, s.sh);
+}
+function number(n, digits, right, y) {
+  for (let i = 0; i < digits; i++) { right -= 12; put(glyphs[48 + n % 10], right, y); n = Math.floor(n / 10); }
+}
+function text(str, x, y) {
+  for (let i = 0; i < str.length; i++) { const g = glyphs[str.charCodeAt(i)]; if (g) put(g, x + i * 12, y); }
+}
+function centered(str, y) { text(str, (W - str.length * 12 + 2) / 2, y); }
+function message(a, b) {                  // on a plain panel, so moon and clouds never run through it
+  const y = HUD + Math.max(10, OY - HUD - 40), pw = Math.min(boxW, Math.max(290 * S, 560 * (window.devicePixelRatio || 1)));
+  ctx.fillRect(Math.round((boxW - pw) / 2), Math.round((y - 8) * S), Math.round(pw), Math.round((b ? 70 : 46) * S));
+  centered(a, y);
+  if (b) centered(b, y + 24);
+  ctx.font = smallFont; ctx.textAlign = 'center'; ctx.textBaseline = 'top'; ctx.fillStyle = ink;
+  ctx.fillText('Space / \u2191 jump    \u2193 duck    P pause    O settings    M sound    F fullscreen    T show FPS', boxW / 2, (y + (b ? 46 : 22)) * S, boxW - 16);
+}
+function draw() {
+  const tone = Math.round(night * (STEPS - 1)), bg = bgColors[Math.round(night * (BG_STEPS - 1))];
+  sheet = sheets[tone]; ink = palettes[tone].ink;
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  if (night > 0.5) {
+    ctx.globalAlpha = (night - 0.5) * 1.4;
+    for (let i = 0; i < stars.length; i++) put(S_STAR, stars[i].x, skyY(stars[i].y));
+    put(S_MOON[moonPhase], moonX, HUD + 8 + (OY - HUD) * 0.15);
+    ctx.globalAlpha = 1;
+  }
+  for (let i = 0; i < clouds.length; i++) put(S_CLOUD, clouds[i].x, skyY(clouds[i].y));
+
+  const total = GROUND_W * S, view = canvas.width, gy = Math.round((OY + 134) * S), gh = GROUND_H * S;
+  let from = Math.round(groundX * S) % total;
+  for (let x = 0; x < view;) {
+    const n = Math.min(view - x, total - from);
+    ctx.drawImage(sheet, from, 0, n, gh, x, gy, n, gh);
+    x += n; from = 0;
+  }
+  for (let i = 0; i < obstacles.length; i++) {
+    const o = obstacles[i];
+    if (!o.on) continue;
+    if (o.type === BIRD_T) put(S_BIRD[Math.floor(clock / 170) & 1], o.x, OY + o.y);
+    else {
+      const set = o.type === SMALL_T ? S_SMALL : S_LARGE;
+      for (let c = 0; c < o.count; c++) put(set[(o.look + c) & 1], o.x + c * T_WIDTH[o.type], OY + o.y);
+    }
+  }
+
+  const step = Math.floor(clock / 85) & 1;
+  if (state === OVER) put(S_DEAD, 24, OY + FLOOR - 44 - height);
+  else if (ducking) put(S_DUCK[step], 24, OY + FLOOR - 26);
+  else put(airborne || state === READY ? S_STAND : S_RUN[step], 24, OY + FLOOR - 44 - height);
+
+  ctx.fillStyle = bg;
+  if (state === READY) message('PRESS SPACE TO START', '');
+  else if (state === PAUSED) message('PAUSED', '');
+  else if (state === OVER) message('GAME OVER', 'SPACE TO PLAY AGAIN');
+
+  // FPS and scores live in their own strip above the game box, in fixed colours
+  const dark = settings.surround === 'dark', hudTone = dark ? STEPS - 1 : 0;
+  sheet = sheets[hudTone];
+  ctx.fillStyle = CHOICES.surround[settings.surround];
+  ctx.fillRect(0, 0, boxW, HUD * S);
+  if (best > 0) { text('HI', W - 172, 3); number(best, 5, W - 80, 3); }
+  if (flash <= 0 || (Math.floor(flash / 170) & 1)) {
+    number(flash > 0 ? score - score % 100 : score, 5, W - 8, 3);
+  }
+  if (settings.fps) {
+    ctx.font = smallFont; ctx.textAlign = 'left'; ctx.textBaseline = 'middle'; ctx.fillStyle = palettes[hudTone].ink;
+    ctx.fillText(statsText, 8 * S, HUD * S / 2);
+  }
+}
+/* ------------------------------- loop ------------------------------ */
+let raf = 0, prev = 0, period = FRAME, fast = 0;
+let statsText = 'FPS', statStart = 0, statFrames = 0, statWorst = 0;
+
+function loop(now) {
+  raf = 0;
+  let dt = prev ? now - prev : period;
+  prev = now;
+
+  statFrames++;
+  if (dt > statWorst) statWorst = dt;
+  if (now - statStart >= 1000) {
+    if (settings.fps) statsText = Math.round(statFrames * 1000 / (now - statStart)) + ' FPS, slowest frame ' + Math.round(statWorst) + ' ms';
+    statStart = now; statFrames = 0; statWorst = 0;
+  }
+
+  // Browser timestamps jitter slightly. Snap to whole screen refreshes for even motion.
+  if (dt < period * 0.85 && dt > 2) { if (++fast > 10) { period = dt; fast = 0; } } else fast = 0;
+  const k = Math.round(dt / period);
+  if (k >= 1 && Math.abs(dt - k * period) < period * 0.15) {
+    if (k === 1) period += (dt - period) * 0.02;
+    dt = k * period;
+  }
+  if (dt > 50) dt = 50;                   // after a hiccup, never leap into a cactus
+  while (dt > 0.01 && state === RUNNING) { const s = Math.min(dt, 17.5); update(s); dt -= s; }
+
+  draw();
+  if (state === RUNNING) raf = requestAnimationFrame(loop);   // fully idle when not playing
+}
+function run() {
+  state = RUNNING; prev = 0; statStart = performance.now(); statFrames = 0; statWorst = 0;
+  if (!raf) raf = requestAnimationFrame(loop);
+}
+function pause() { if (state === RUNNING) { state = PAUSED; jumpHeld = downHeld = false; draw(); } }
+
+/* --------------------------- settings menu ------------------------- */
+const el = id => document.getElementById(id);
+const menu = el('menu');
+function showSettings() {                 // copy the current settings into the form
+  const fixed = settings.width + 'x' + settings.height;
+  el('preset').value = settings.size === 'auto' ? 'auto' : fixed;
+  if (el('preset').selectedIndex < 0) el('preset').value = 'custom';
+  el('width').value = settings.size === 'auto' ? boxW : settings.width;
+  el('height').value = settings.size === 'auto' ? boxH : settings.height;
+  for (const id of ['zoom', 'pace', 'sky', 'surround', 'volume']) el(id).value = settings[id];
+  el('sound').checked = settings.sound; el('fps').checked = settings.fps;
+  el('note').textContent = settings.size !== 'auto' && (boxW < settings.width || boxH < settings.height)
+    ? 'Larger than this window, so it is shown at ' + boxW + ' \u00d7 ' + boxH + '.' : 'Game box now: ' + boxW + ' \u00d7 ' + boxH + '.';
+}
+function applySettings() {
+  save('dino-settings', JSON.stringify(settings));
+  document.documentElement.style.background = document.body.style.background = CHOICES.surround[settings.surround];
+  if (gain) gain.gain.value = settings.volume / 100;
+  if (settings.sky === 'day') night = nightLeft = 0;
+  else if (settings.sky === 'night') night = 1;
+  else if (nightLeft <= 0) night = 0;
+  resize(); showSettings(); draw();
+}
+function openMenu() {
+  pause(); jumpHeld = downHeld = false;
+  el('clear').textContent = 'Clear high score';
+  showSettings(); menu.showModal();
+}
+openButton.addEventListener('click', openMenu);
+menu.addEventListener('close', () => openButton.blur());   // so Space plays instead of reopening the menu
+el('done').addEventListener('click', () => menu.close());
+el('preset').addEventListener('change', e => {
+  const v = e.target.value;
+  if (v === 'custom') { settings.size = 'fixed'; settings.width = clamp(boxW, 400, 7680); settings.height = clamp(boxH, 150, 4320); }
+  else if (v === 'auto') settings.size = 'auto';
+  else { settings.size = 'fixed'; [settings.width, settings.height] = v.split('x').map(Number); }
+  applySettings();
+  if (v === 'custom') { el('preset').value = 'custom'; el('width').focus(); }
+});
+function customSize() {
+  settings.width = clamp(Math.round(+el('width').value) || boxW, 400, 7680);
+  settings.height = clamp(Math.round(+el('height').value) || boxH, 150, 4320);
+  settings.size = 'fixed';
+  applySettings();
+}
+el('width').addEventListener('change', customSize);
+el('height').addEventListener('change', customSize);
+for (const id of ['zoom', 'pace', 'sky', 'surround']) el(id).addEventListener('change', e => { settings[id] = e.target.value; applySettings(); });
+for (const id of ['sound', 'fps']) el(id).addEventListener('change', e => { settings[id] = e.target.checked; applySettings(); });
+el('volume').addEventListener('change', e => { settings.volume = +e.target.value; applySettings(); initAudio(); play(sndJump); });
+el('defaults').addEventListener('click', () => { Object.assign(settings, DEFAULTS); applySettings(); });
+el('clear').addEventListener('click', e => {
+  if (e.target.textContent === 'Clear high score') { e.target.textContent = 'Click again to clear'; return; }
+  best = 0; save('dino-best', 0); e.target.textContent = 'Cleared'; draw();
+});
+
+/* ------------------------------- input ----------------------------- */
+function pressJump(repeat) {
+  if (state === RUNNING) { jumpHeld = true; jumpBuffer = 110; return; }
+  if (repeat) return;
+  initAudio();
+  if (state === PAUSED) run();
+  else if (state === READY || performance.now() - overAt > 400) { reset(); jumpHeld = true; jumpBuffer = 110; run(); }
+}
+addEventListener('keydown', e => {
+  if (e.ctrlKey || e.altKey || e.metaKey) return;
+  if (menu.open) { if (e.code === 'KeyO' && !e.repeat) { e.preventDefault(); menu.close(); } return; }
+  switch (e.code) {
+    case 'Space': case 'ArrowUp': case 'KeyW': e.preventDefault(); pressJump(e.repeat); break;
+    case 'Enter': e.preventDefault(); if (state !== RUNNING) pressJump(e.repeat); break;
+    case 'ArrowDown': case 'KeyS': e.preventDefault(); downHeld = true; break;
+    case 'KeyP': e.preventDefault(); if (e.repeat) break; if (state === RUNNING) pause(); else if (state === PAUSED) run(); break;
+    case 'KeyM': e.preventDefault(); if (e.repeat) break; settings.sound = !settings.sound; save('dino-settings', JSON.stringify(settings)); break;
+    case 'KeyO': e.preventDefault(); if (!e.repeat) openMenu(); break;
+    case 'KeyT': e.preventDefault(); if (e.repeat) break; settings.fps = !settings.fps; save('dino-settings', JSON.stringify(settings)); statsText = 'FPS'; if (state !== RUNNING) draw(); break;
+    case 'KeyF': e.preventDefault(); if (e.repeat) break;
+      if (document.fullscreenElement) document.exitFullscreen();
+      else document.documentElement.requestFullscreen().catch(() => {});
+      break;
+  }
+});
+addEventListener('keyup', e => {
+  if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW') jumpHeld = false;
+  else if (e.code === 'ArrowDown' || e.code === 'KeyS') downHeld = false;
+});
+canvas.addEventListener('pointerdown', e => { if (e.button === 0) { e.preventDefault(); pressJump(false); } });
+addEventListener('pointerup', () => { jumpHeld = false; });
+addEventListener('blur', () => { jumpHeld = downHeld = false; pause(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) pause(); });
+let resizeTimer = 0;
+addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { resize(); if (menu.open) showSettings(); draw(); }, 120); });
+
+applySettings();
+/*TEST-HOOK*/
+})();
+</script>
+</body>
+</html>
