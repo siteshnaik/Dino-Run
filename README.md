@@ -4,8 +4,6 @@ An offline endless runner for Firefox, inspired by Chrome's dinosaur game. It is
 
 It was made to run smoothly on a low-power laptop, without the stutter Chrome's version can show when day changes to night.
 
-![Dino Run start screen](screenshot.png)
-
 ## Play
 
 1. Download `dino.html`.
