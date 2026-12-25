@@ -16,6 +16,7 @@
   dialog::backdrop { background: rgba(0, 0, 0, .35); }
   h2 { margin: 0 0 10px; font-size: 18px; font-weight: 600; }
   .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 36px; }
+  .row[hidden] { display: none; }
   .row select, .row input[type=range] { width: 210px; box-sizing: border-box; }
   .row input[type=number] { width: 84px; box-sizing: border-box; }
   dialog select, dialog input[type=number], dialog button { padding: 4px 8px; border: 1px solid #555963; border-radius: 4px;
@@ -24,7 +25,7 @@
   dialog button { cursor: pointer; padding: 6px 12px; }
   dialog button:hover { background: #343740; }
   dialog :focus-visible, #open:focus-visible { outline: 2px solid #9fb4e8; outline-offset: 1px; }
-  #note { margin: 0 0 6px; color: #b3b6be; font-size: 13px; }
+  #note, #limit-note { margin: 0 0 6px; color: #b3b6be; font-size: 13px; }
   .buttons { display: flex; gap: 8px; margin-top: 14px; }
   #done { margin-left: auto; background: #dfe3ee; color: #17181c; border-color: #dfe3ee; }
   #done:hover { background: #fff; }</style>
@@ -60,6 +61,10 @@
     <select id="surround"><option value="dark">Dark</option><option value="light">Light</option></select></div>
   <div class="row"><label for="sound">Sound</label><input id="sound" type="checkbox"></div>
   <div class="row"><label for="volume">Volume</label><input id="volume" type="range" min="0" max="100" step="5"></div>
+  <div class="row"><label for="limit">FPS limit</label>
+    <select id="limit"><option value="screen">Match my screen (smoothest)</option><option value="24">24 FPS</option><option value="30">30 FPS</option><option value="60">60 FPS</option><option value="120">120 FPS</option><option value="custom">Custom</option><option value="off">Uncapped</option></select></div>
+  <div class="row" id="limit-row"><label for="limitFps">Custom FPS (10 to 1000)</label><input id="limitFps" type="number" min="10" max="1000"></div>
+  <p id="limit-note"></p>
   <div class="row"><label for="fps">Show FPS</label><input id="fps" type="checkbox"></div>
   <div class="buttons"><button id="defaults">Restore defaults</button><button id="clear">Clear high score</button><button id="done">Done</button></div>
 </dialog>
@@ -254,9 +259,10 @@ function buildSheets() {
 }
 
 /* ----------------------------- settings ---------------------------- */
-const DEFAULTS = { size: 'auto', width: 1366, height: 504, zoom: 'normal', pace: 'normal', sky: 'cycle', surround: 'dark', sound: true, volume: 100, fps: true };
+const DEFAULTS = { size: 'auto', width: 1366, height: 504, zoom: 'normal', pace: 'normal', sky: 'cycle', surround: 'dark', sound: true, volume: 100, fps: true, limit: 'screen', limitFps: 45 };
 const CHOICES = { zoom: { small: 680, normal: 540, large: 450 }, pace: { slow: 5, normal: 6, fast: 8 },
-  sky: { cycle: 1, day: 1, night: 1 }, surround: { dark: '#17181c', light: '#dcdde1' }, size: { auto: 1, fixed: 1 } };
+  sky: { cycle: 1, day: 1, night: 1 }, surround: { dark: '#17181c', light: '#dcdde1' }, size: { auto: 1, fixed: 1 },
+  limit: { screen: 0, 24: 24, 30: 30, 60: 60, 120: 120, custom: 0, off: Infinity } };
 const settings = Object.assign({}, DEFAULTS);
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 try {
@@ -268,6 +274,7 @@ try {
   }
   settings.width = clamp(settings.width, 400, 7680); settings.height = clamp(settings.height, 150, 4320);
   settings.volume = clamp(settings.volume, 0, 100);
+  settings.limitFps = clamp(Math.round(settings.limitFps), 10, 1000);
 } catch (e) {}
 
 let boxW = 0, boxH = 0;                   // actual game box in screen pixels
@@ -552,21 +559,52 @@ function draw() {
   }
 }
 /* ------------------------------- loop ------------------------------ */
-let raf = 0, prev = 0, period = FRAME, fast = 0;
+let queued = false, prev = 0, period = FRAME, fast = 0;
 let statsText = 'FPS', statStart = 0, statFrames = 0, statWorst = 0;
 
-function loop(now) {
-  raf = 0;
+// FPS limit. Up to the screen's refresh rate, frames stay in step with the screen and the extra
+// ones are skipped. Above it, requestAnimationFrame is too slow, so a message loop drives the game.
+let refresh = 60, measuring = false;      // screen refresh rate, measured while the game is idle
+let interval = 0, free = false;           // ms per frame (0 = every refresh); free = not tied to the screen
+let owed = 0, credit = 0, lastDraw = 0;   // game time not yet played, time towards the next frame
+const channel = new MessageChannel();
+channel.port1.onmessage = () => freeTick();
+
+function applyLimit() {
+  const cap = settings.limit === 'custom' ? settings.limitFps : CHOICES.limit[settings.limit];
+  free = cap > refresh * 1.1;
+  interval = !cap || (!free && cap > refresh * 0.9) ? 0 : 1000 / cap;
+}
+function measureRefresh() {
+  if (measuring || state === RUNNING) return;
+  measuring = true;
+  const gaps = [];
+  let before = 0;
+  requestAnimationFrame(function tick(now) {
+    if (state === RUNNING) { measuring = false; return; }
+    if (before) gaps.push(now - before);
+    before = now;
+    if (gaps.length < 40) { requestAnimationFrame(tick); return; }
+    measuring = false;
+    const mid = gaps.slice().sort((a, b) => a - b)[20];
+    const good = gaps.filter(g => Math.abs(g - mid) < mid * 0.3);
+    const avg = good.reduce((a, b) => a + b, 0) / good.length;
+    if (avg > 1 && avg < 60) refresh = 1000 / avg;
+    applyLimit(); showLimit();
+  });
+}
+function schedule() {
+  queued = true;
+  if (!free) { requestAnimationFrame(screenTick); return; }
+  const wait = interval - credit - (performance.now() - prev);
+  if (wait > 6) setTimeout(freeTick, wait - 5);   // sleep through most of a long wait
+  else channel.port2.postMessage(0);
+}
+
+function screenTick(now) {
+  queued = false;
   let dt = prev ? now - prev : period;
   prev = now;
-
-  statFrames++;
-  if (dt > statWorst) statWorst = dt;
-  if (now - statStart >= 1000) {
-    if (settings.fps) statsText = Math.round(statFrames * 1000 / (now - statStart)) + ' FPS, slowest frame ' + Math.round(statWorst) + ' ms';
-    statStart = now; statFrames = 0; statWorst = 0;
-  }
-
   // Browser timestamps jitter slightly. Snap to whole screen refreshes for even motion.
   if (dt < period * 0.85 && dt > 2) { if (++fast > 10) { period = dt; fast = 0; } } else fast = 0;
   const k = Math.round(dt / period);
@@ -574,15 +612,40 @@ function loop(now) {
     if (k === 1) period += (dt - period) * 0.02;
     dt = k * period;
   }
-  if (dt > 50) dt = 50;                   // after a hiccup, never leap into a cactus
+  advance(dt, now, period * 0.1);
+}
+function freeTick() {
+  queued = false;
+  const now = performance.now(), dt = prev ? now - prev : period;
+  prev = now;
+  advance(dt, now, 0);
+}
+function advance(dt, now, slack) {
+  owed += dt; credit += dt;
+  if (dt > 0 && credit >= interval - slack) {   // Firefox's clock moves in 1 ms steps, so dt can be 0
+    credit -= interval;
+    if (credit > interval) credit = 0;    // late: carry on from here instead of rushing to catch up
+    frame(now);
+  }
+  if (state === RUNNING) schedule();      // fully idle when not playing
+}
+function frame(now) {
+  statFrames++;
+  if (lastDraw && now - lastDraw > statWorst) statWorst = now - lastDraw;
+  lastDraw = now;
+  if (now - statStart >= 1000) {
+    if (settings.fps) statsText = Math.round(statFrames * 1000 / (now - statStart)) + ' FPS, slowest frame ' + Math.round(statWorst) + ' ms';
+    statStart = now; statFrames = 0; statWorst = 0;
+  }
+  let dt = Math.min(owed, Math.max(50, interval * 1.5));   // after a hiccup, never leap into a cactus
+  owed = 0;
   while (dt > 0.01 && state === RUNNING) { const s = Math.min(dt, 17.5); update(s); dt -= s; }
-
   draw();
-  if (state === RUNNING) raf = requestAnimationFrame(loop);   // fully idle when not playing
 }
 function run() {
-  state = RUNNING; prev = 0; statStart = performance.now(); statFrames = 0; statWorst = 0;
-  if (!raf) raf = requestAnimationFrame(loop);
+  state = RUNNING; prev = 0; lastDraw = 0; owed = 0; statStart = performance.now(); statFrames = 0; statWorst = 0;
+  applyLimit(); credit = interval;        // draw the first frame straight away
+  if (!queued) schedule();
 }
 function pause() { if (state === RUNNING) { state = PAUSED; jumpHeld = downHeld = false; draw(); } }
 
@@ -597,8 +660,14 @@ function showSettings() {                 // copy the current settings into the 
   el('height').value = settings.size === 'auto' ? boxH : settings.height;
   for (const id of ['zoom', 'pace', 'sky', 'surround', 'volume']) el(id).value = settings[id];
   el('sound').checked = settings.sound; el('fps').checked = settings.fps;
+  showLimit();
   el('note').textContent = settings.size !== 'auto' && (boxW < settings.width || boxH < settings.height)
     ? 'Larger than this window, so it is shown at ' + boxW + ' \u00d7 ' + boxH + '.' : 'Game box now: ' + boxW + ' \u00d7 ' + boxH + '.';
+}
+function showLimit() {
+  el('limit').value = settings.limit; el('limitFps').value = settings.limitFps;
+  el('limit-row').hidden = settings.limit !== 'custom';
+  el('limit-note').textContent = free ? 'Your screen shows about ' + Math.round(refresh) + ' FPS. Going higher uses more power and may look less smooth.' : '';
 }
 function applySettings() {
   save('dino-settings', JSON.stringify(settings));
@@ -607,12 +676,12 @@ function applySettings() {
   if (settings.sky === 'day') night = nightLeft = 0;
   else if (settings.sky === 'night') night = 1;
   else if (nightLeft <= 0) night = 0;
-  resize(); showSettings(); draw();
+  applyLimit(); resize(); showSettings(); draw();
 }
 function openMenu() {
   pause(); jumpHeld = downHeld = false;
   el('clear').textContent = 'Clear high score';
-  showSettings(); menu.showModal();
+  showSettings(); menu.showModal(); measureRefresh();
 }
 openButton.addEventListener('click', openMenu);
 menu.addEventListener('close', () => openButton.blur());   // so Space plays instead of reopening the menu
@@ -633,7 +702,8 @@ function customSize() {
 }
 el('width').addEventListener('change', customSize);
 el('height').addEventListener('change', customSize);
-for (const id of ['zoom', 'pace', 'sky', 'surround']) el(id).addEventListener('change', e => { settings[id] = e.target.value; applySettings(); });
+for (const id of ['zoom', 'pace', 'sky', 'surround', 'limit']) el(id).addEventListener('change', e => { settings[id] = e.target.value; applySettings(); });
+el('limitFps').addEventListener('change', e => { settings.limitFps = clamp(Math.round(+e.target.value) || DEFAULTS.limitFps, 10, 1000); applySettings(); });
 for (const id of ['sound', 'fps']) el(id).addEventListener('change', e => { settings[id] = e.target.checked; applySettings(); });
 el('volume').addEventListener('change', e => { settings.volume = +e.target.value; applySettings(); initAudio(); play(sndJump); });
 el('defaults').addEventListener('click', () => { Object.assign(settings, DEFAULTS); applySettings(); });
@@ -679,6 +749,7 @@ let resizeTimer = 0;
 addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { resize(); if (menu.open) showSettings(); draw(); }, 120); });
 
 applySettings();
+measureRefresh();
 /*TEST-HOOK*/
 })();
 </script>
